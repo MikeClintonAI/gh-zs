@@ -1,0 +1,412 @@
+#!/usr/bin/env bash
+# gh-zs — Zero Shot GitHub CLI extension
+# Instant AI-powered PR descriptions, diplomatic code reviews, and release notes.
+# https://zeroshot.now
+
+set -euo pipefail
+
+VERSION="1.0.0"
+ZS_DOWNLOAD_URL="https://zeroshot.now/download/zs.mjs"
+ZS_CACHE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/gh-zs"
+ZS_CACHED_SCRIPT="$ZS_CACHE_DIR/zs.mjs"
+
+# Global flags forwarded to zs
+LOCAL_MODE=0
+MODEL_NAME=""
+VOICE_PROFILE=""
+API_URL=""
+CUSTOM_LENS=""
+EXTRA_ZS_ARGS=()
+
+err()  { printf '[gh-zs] Error: %s\n' "$*" >&2; }
+info() { printf '[gh-zs] %s\n' "$*" >&2; }
+
+usage() {
+  cat <<'HELP_EOF'
+gh-zs — Zero Shot GitHub CLI extension (v1.0.0)
+Polish PR descriptions, code reviews, and release notes across 996 specialized lenses.
+
+USAGE
+  gh zs pr [options]                 Generate a clean PR description from your git diff
+  gh zs review [options] [text...]   Rewrite a code review comment (diplomat / code-reviewer)
+  gh zs release [options] [range]    Turn git log into crisp release notes (changelog-entry)
+  gh zs lenses [query]               Browse or search the 996 Zero Shot lenses
+  gh zs doctor                       Verify node, zs CLI, auth, and Ollama connectivity
+  gh zs <text...>                    Rewrite arbitrary text with Zero Shot
+
+SUBCOMMAND OPTIONS
+  pr:
+    --base <ref>         Base branch/ref to diff against (auto-detects origin/main, main, master)
+    --staged             Use only staged changes (`git diff --cached`)
+    --create             Open a new PR via `gh pr create --body ...` (uses --fill-first for title)
+    --edit [pr]          Update an existing PR description via `gh pr edit`
+    --copy               Copy generated PR description to clipboard
+    --max-diff <bytes>   Truncate diff payload at N bytes (default: 24000)
+
+  review:
+    --mode <diplomat|code-reviewer>  Lens preset (default: diplomat)
+    --pr <number>        Post rewritten comment to PR via `gh pr comment`
+    --copy               Copy rewritten review to clipboard
+
+  release:
+    --from <tag/ref>     Start tag/ref (defaults to latest git tag)
+    --to <ref>           End ref (default: HEAD)
+    --copy               Copy release notes to clipboard
+
+GLOBAL OPTIONS
+  -l, --lens <id>        Override Zero Shot lens ID
+  --local                Run offline via local Ollama ($0, http://127.0.0.1:11434/v1)
+  --model <name>         Ollama model name for --local (e.g. llama3.2, qwen2.5:7b)
+  -v, --voice <style>    Personal Voice DNA hint (max 240 chars)
+  --api <url>            Override Zero Shot API URL (default: https://api.zeroshot.now)
+  -h, --help             Show this help
+  -V, --version          Show extension version
+
+EXAMPLES
+  gh zs pr
+  gh zs pr --base main --create
+  gh zs pr --local --model qwen2.5:7b
+  gh zs review "this function is super messy and breaks edge cases"
+  echo "why did you skip null checks here" | gh zs review --mode code-reviewer
+  gh zs release v1.2.0..HEAD
+HELP_EOF
+}
+
+# Resolve `zs` binary or auto-bootstrap `zs.mjs` from https://zeroshot.now/download/zs.mjs
+resolve_zs() {
+  if [ -n "${GH_ZS_BIN:-}" ] && [ -x "$GH_ZS_BIN" ]; then
+    ZS_CMD=("$GH_ZS_BIN")
+    return 0
+  fi
+  if command -v zs >/dev/null 2>&1; then
+    ZS_CMD=("$(command -v zs)")
+    return 0
+  fi
+  for candidate in "$HOME/.zeroshot/bin/zs" "$HOME/.local/bin/zs"; do
+    if [ -x "$candidate" ]; then
+      ZS_CMD=("$candidate")
+      return 0
+    fi
+  done
+
+  if ! command -v node >/dev/null 2>&1; then
+    err "Node.js (>=18) is required to run Zero Shot CLI. Install Node or run: curl -fsSL https://zeroshot.now/install.sh | ZEROSHOT_CLI_ONLY=1 sh"
+    exit 1
+  fi
+
+  if [ ! -f "$ZS_CACHED_SCRIPT" ]; then
+    info "Bootstrapping Zero Shot CLI from $ZS_DOWNLOAD_URL ..."
+    mkdir -p "$ZS_CACHE_DIR"
+    if ! curl -fsSL "$ZS_DOWNLOAD_URL" -o "${ZS_CACHED_SCRIPT}.tmp"; then
+      rm -f "${ZS_CACHED_SCRIPT}.tmp"
+      err "Failed to download $ZS_DOWNLOAD_URL"
+      exit 1
+    fi
+    mv "${ZS_CACHED_SCRIPT}.tmp" "$ZS_CACHED_SCRIPT"
+  fi
+  ZS_CMD=("node" "$ZS_CACHED_SCRIPT")
+}
+
+run_zs() {
+  local lens="$1"
+  shift
+  resolve_zs
+  local args=()
+  if [ -n "$lens" ]; then
+    args+=("-l" "$lens")
+  fi
+  args+=("--app" "github")
+  if [ "$LOCAL_MODE" -eq 1 ]; then
+    args+=("--local")
+  fi
+  if [ -n "$MODEL_NAME" ]; then
+    args+=("--model" "$MODEL_NAME")
+  fi
+  if [ -n "$VOICE_PROFILE" ]; then
+    args+=("--voice" "$VOICE_PROFILE")
+  fi
+  if [ -n "$API_URL" ]; then
+    args+=("--api" "$API_URL")
+  fi
+  if [ "${#EXTRA_ZS_ARGS[@]}" -gt 0 ]; then
+    args+=("${EXTRA_ZS_ARGS[@]}")
+  fi
+  "${ZS_CMD[@]}" "${args[@]}" "$@"
+}
+
+copy_to_clipboard() {
+  local content="$1"
+  if command -v pbcopy >/dev/null 2>&1; then
+    printf '%s' "$content" | pbcopy
+  elif command -v wl-copy >/dev/null 2>&1; then
+    printf '%s' "$content" | wl-copy
+  elif command -v xclip >/dev/null 2>&1; then
+    printf '%s' "$content" | xclip -selection clipboard
+  elif command -v clip.exe >/dev/null 2>&1; then
+    printf '%s' "$content" | clip.exe
+  else
+    info "Clipboard utility not found; output printed to stdout."
+    return 0
+  fi
+  info "Copied to clipboard."
+}
+
+detect_base_ref() {
+  if git rev-parse --verify --quiet origin/HEAD >/dev/null 2>&1; then
+    git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || echo "origin/main"
+    return
+  fi
+  for ref in origin/main origin/master main master; do
+    if git rev-parse --verify --quiet "$ref" >/dev/null 2>&1; then
+      echo "$ref"
+      return
+    fi
+  done
+  echo "HEAD~1"
+}
+
+cmd_pr() {
+  local base_ref=""
+  local staged=0
+  local do_create=0
+  local do_edit=0
+  local edit_target=""
+  local do_copy=0
+  local max_diff=24000
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --base) base_ref="$2"; shift 2 ;;
+      --staged) staged=1; shift ;;
+      --create) do_create=1; shift ;;
+      --edit)
+        do_edit=1
+        if [ "${2:-}" != "" ] && [[ "${2:-}" != -* ]]; then
+          edit_target="$2"; shift 2
+        else
+          shift
+        fi
+        ;;
+      --copy|-c) do_copy=1; shift ;;
+      --max-diff) max_diff="$2"; shift 2 ;;
+      -l|--lens) CUSTOM_LENS="$2"; shift 2 ;;
+      --local) LOCAL_MODE=1; shift ;;
+      --model) MODEL_NAME="$2"; shift 2 ;;
+      -v|--voice) VOICE_PROFILE="$2"; shift 2 ;;
+      --api) API_URL="$2"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      *) err "Unknown option for 'pr': $1"; exit 2 ;;
+    esac
+  done
+
+  if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    err "Not inside a git repository."
+    exit 1
+  fi
+
+  local diff_stat=""
+  local diff_body=""
+  local commits=""
+
+  if [ "$staged" -eq 1 ]; then
+    diff_stat="$(git diff --cached --stat)"
+    diff_body="$(git diff --cached)"
+  else
+    [ -n "$base_ref" ] || base_ref="$(detect_base_ref)"
+    if git rev-parse --verify --quiet "$base_ref" >/dev/null 2>&1; then
+      commits="$(git log --oneline "${base_ref}..HEAD" 2>/dev/null || true)"
+      diff_stat="$(git diff --stat "${base_ref}...HEAD" 2>/dev/null || git diff --stat)"
+      diff_body="$(git diff "${base_ref}...HEAD" 2>/dev/null || git diff)"
+    fi
+    if [ -z "$diff_body" ]; then
+      diff_stat="$(git diff --stat)"
+      diff_body="$(git diff)"
+    fi
+    if [ -z "$diff_body" ]; then
+      diff_stat="$(git diff --cached --stat)"
+      diff_body="$(git diff --cached)"
+    fi
+  fi
+
+  if [ -z "$diff_body" ] && [ -z "$commits" ]; then
+    err "No git diff or commits found. Stage changes or pass --base <ref>."
+    exit 1
+  fi
+
+  local truncated_diff
+  truncated_diff="$(printf '%s' "$diff_body" | head -c "$max_diff")"
+
+  local payload
+  payload="$(printf 'Commits:\n%s\n\nChanged files:\n%s\n\nDiff:\n%s\n' "${commits:-"(working tree)"}" "$diff_stat" "$truncated_diff")"
+
+  local lens="${CUSTOM_LENS:-pr-description}"
+  local result
+  result="$(printf '%s' "$payload" | run_zs "$lens")"
+
+  if [ "$do_copy" -eq 1 ]; then
+    copy_to_clipboard "$result"
+  fi
+
+  if [ "$do_create" -eq 1 ]; then
+    gh pr create --fill-first --body "$result"
+  elif [ "$do_edit" -eq 1 ]; then
+    if [ -n "$edit_target" ]; then
+      gh pr edit "$edit_target" --body "$result"
+    else
+      gh pr edit --body "$result"
+    fi
+  else
+    printf '%s\n' "$result"
+  fi
+}
+
+cmd_review() {
+  local mode="diplomat"
+  local pr_num=""
+  local do_copy=0
+  local text_parts=()
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --mode) mode="$2"; shift 2 ;;
+      --pr) pr_num="$2"; shift 2 ;;
+      --copy|-c) do_copy=1; shift ;;
+      -l|--lens) CUSTOM_LENS="$2"; shift 2 ;;
+      --local) LOCAL_MODE=1; shift ;;
+      --model) MODEL_NAME="$2"; shift 2 ;;
+      -v|--voice) VOICE_PROFILE="$2"; shift 2 ;;
+      --api) API_URL="$2"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      --) shift; text_parts+=("$@"); break ;;
+      -*) err "Unknown option for 'review': $1"; exit 2 ;;
+      *) text_parts+=("$1"); shift ;;
+    esac
+  done
+
+  local input=""
+  if [ "${#text_parts[@]}" -gt 0 ]; then
+    input="${text_parts[*]}"
+  elif [ ! -t 0 ]; then
+    input="$(cat)"
+  else
+    err "Provide review text as arguments or pipe via stdin."
+    exit 2
+  fi
+
+  local lens="${CUSTOM_LENS:-$mode}"
+  case "$lens" in
+    diplomat|code-reviewer) ;;
+    reviewer) lens="code-reviewer" ;;
+  esac
+
+  local result
+  result="$(printf '%s' "$input" | run_zs "$lens")"
+
+  if [ "$do_copy" -eq 1 ]; then
+    copy_to_clipboard "$result"
+  fi
+
+  if [ -n "$pr_num" ]; then
+    gh pr comment "$pr_num" --body "$result"
+  else
+    printf '%s\n' "$result"
+  fi
+}
+
+cmd_release() {
+  local from_ref=""
+  local to_ref="HEAD"
+  local range=""
+  local do_copy=0
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --from) from_ref="$2"; shift 2 ;;
+      --to) to_ref="$2"; shift 2 ;;
+      --copy|-c) do_copy=1; shift ;;
+      -l|--lens) CUSTOM_LENS="$2"; shift 2 ;;
+      --local) LOCAL_MODE=1; shift ;;
+      --model) MODEL_NAME="$2"; shift 2 ;;
+      -v|--voice) VOICE_PROFILE="$2"; shift 2 ;;
+      --api) API_URL="$2"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      -*) err "Unknown option for 'release': $1"; exit 2 ;;
+      *) range="$1"; shift ;;
+    esac
+  done
+
+  if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    err "Not inside a git repository."
+    exit 1
+  fi
+
+  if [ -z "$range" ]; then
+    if [ -z "$from_ref" ]; then
+      from_ref="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+    fi
+    if [ -n "$from_ref" ]; then
+      range="${from_ref}..${to_ref}"
+    else
+      range="$to_ref"
+    fi
+  fi
+
+  local commits
+  commits="$(git log --pretty=format:'- %s (%h)' "$range" 2>/dev/null || true)"
+  if [ -z "$commits" ]; then
+    err "No commits found in range: $range"
+    exit 1
+  fi
+
+  local lens="${CUSTOM_LENS:-changelog-entry}"
+  local payload
+  payload="$(printf 'Release range: %s\n\nCommits:\n%s\n' "$range" "$commits")"
+
+  local result
+  result="$(printf '%s' "$payload" | run_zs "$lens")"
+
+  if [ "$do_copy" -eq 1 ]; then
+    copy_to_clipboard "$result"
+  fi
+  printf '%s\n' "$result"
+}
+
+main() {
+  if [ "$#" -eq 0 ]; then
+    usage
+    exit 0
+  fi
+
+  case "$1" in
+    -h|--help|help)
+      usage
+      exit 0
+      ;;
+    -V|--version|version)
+      printf 'gh-zs %s\n' "$VERSION"
+      exit 0
+      ;;
+    pr)
+      shift
+      cmd_pr "$@"
+      ;;
+    review)
+      shift
+      cmd_review "$@"
+      ;;
+    release)
+      shift
+      cmd_release "$@"
+      ;;
+    lenses|search|doctor|status|login|whoami|suggest)
+      resolve_zs
+      "${ZS_CMD[@]}" "$@"
+      ;;
+    *)
+      resolve_zs
+      "${ZS_CMD[@]}" "$@"
+      ;;
+  esac
+}
+
+main "$@"
