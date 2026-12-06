@@ -234,7 +234,7 @@ cmd_pr() {
   fi
 
   local truncated_diff
-  truncated_diff="$(printf '%s' "$diff_body" | head -c "$max_diff")"
+  truncated_diff="${diff_body:0:$max_diff}"
 
   local payload
   payload="$(printf 'Commits:\n%s\n\nChanged files:\n%s\n\nDiff:\n%s\n' "${commits:-"(working tree)"}" "$diff_stat" "$truncated_diff")"
